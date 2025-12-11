@@ -81,10 +81,11 @@ def recover_alternate_screen_after
   returns
 end
 
-def prompt_char! # raises Timeout::Error
+def prompt_key! # raises Timeout::Error
+  # Read a key directly from tmux without showing command-prompt
   tmp_file = Tempfile.new 'tmux-jump-to-line'
   Kernel.spawn(
-    'tmux', 'command-prompt', '-1', '-p', 'char:',
+    'tmux', 'command-prompt', '-1', '-p', '',
     "run-shell \"printf '%1' >> #{tmp_file.path}\"")
   result_queue = Queue.new
   thread_0 = async_read_char_from_file! tmp_file, result_queue
@@ -129,18 +130,6 @@ def async_detect_user_escape(result_queue)
       end
     end
   end
-end
-
-def positions_of(jump_to_char, screen_chars)
-  positions = []
-
-  positions << 0 if screen_chars[0] =~ /\w/ && screen_chars[0].downcase == jump_to_char
-  screen_chars.each_char.with_index do |char, i|
-    if (char =~ /\w/).nil? && screen_chars[i+1] && screen_chars[i+1].downcase == jump_to_char
-      positions << i+1
-    end
-  end
-  positions
 end
 
 def positions_of_line_starts(screen_chars)
@@ -191,11 +180,28 @@ def draw_keys_onto_tty(screen_chars, positions, keys, key_len)
   File.open(Config.pane_tty_file, 'a') do |tty|
     cursor = 0
     positions.each_with_index do |pos, i|
-      tty << "#{GRAY}#{screen_chars[cursor..pos-1].gsub("\n", "\n\r")}"
+      # Draw content before the position
+      if pos > cursor
+        tty << "#{GRAY}#{screen_chars[cursor..pos-1].gsub("\n", "\n\r")}"
+      end
+      # Draw the key at the position (overlay on the first character of the line)
       tty << "#{RED}#{keys[i]}"
-      cursor = pos + key_len - (KEYS_POSITION == 'off_left' ? key_len : 0)
+      
+      # Check if this is an empty line (the character at pos is a newline)
+      # For empty lines, we need to preserve the newline after the key
+      if pos < screen_chars.length && screen_chars[pos] == "\n"
+        # This is an empty line, add the newline after the key
+        tty << "#{GRAY}\n\r"
+        cursor = pos + 1
+      else
+        # Not an empty line, move cursor past the key
+        cursor = pos + key_len
+      end
     end
-    tty << "#{GRAY}#{screen_chars[cursor..-1].gsub("\n", "\n\r")}"
+    # Draw remaining content
+    if cursor < screen_chars.length
+      tty << "#{GRAY}#{screen_chars[cursor..-1].gsub("\n", "\n\r")}"
+    end
     tty << HOME_SEQ
   end
 end
@@ -214,7 +220,7 @@ def prompt_position_index!(positions, screen_chars) # raises Timeout::Error
   keys = keys_for positions.size
   key_len = keys.first.size
   draw_keys_onto_tty screen_chars, positions, keys, key_len
-  key_index = KEYS.index(prompt_char!)
+  key_index = KEYS.index(prompt_key!)
   if !key_index.nil? && key_len > 1
     magnitude = KEYS.size ** (key_len - 1)
     range_beginning = key_index * magnitude # p.e. 2 * 22^1
@@ -230,50 +236,21 @@ def prompt_position_index!(positions, screen_chars) # raises Timeout::Error
 end
 
 def main
-  line_mode = ENV['JUMP_LINE_MODE'] == '1'
-  
-  unless line_mode
-    begin
-      jump_to_char = read_char_from_file! File.new(Config.tmp_file)
-    rescue Timeout::Error
-      Kernel.exit
-    end
-  end
-  
   `tmux send-keys -X -t #{Config.pane_nr} cancel` if Config.pane_mode == '1'
   start = -Config.scroll_position
   ending = -Config.scroll_position + Config.pane_height - 1
-  screen_chars =
-    `tmux capture-pane -p -t #{Config.pane_nr} -S #{start} -E #{ending}`[0..-2].gsub("︎", '') # without colors
+  screen_chars_raw = `tmux capture-pane -p -t #{Config.pane_nr} -S #{start} -E #{ending}`
+  screen_chars = screen_chars_raw.nil? ? '' : screen_chars_raw[0..-2].gsub("︎", '') # without colors
   
-  if line_mode
-    positions = positions_of_line_starts screen_chars
-  else
-    positions = positions_of jump_to_char, screen_chars
-  end
+  positions = positions_of_line_starts screen_chars
   
   position_index = recover_screen_after do
     prompt_position_index! positions, screen_chars
   end
   Kernel.exit 0 if position_index.nil?
   
-  if line_mode
-    # Jump to line start
-    jump_to_line_start positions[position_index], screen_chars
-  else
-    # Original jump to character position
-    jump_to = positions[position_index]
-    `tmux copy-mode -t #{Config.pane_nr}`
-     # begin: tmux weirdness when 1st line is empty
-    `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
-    `tmux send-keys -X -t #{Config.pane_nr} top-line`
-    `tmux send-keys -X -t #{Config.pane_nr} -N 200 cursor-right`
-     # end
-    `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
-    `tmux send-keys -X -t #{Config.pane_nr} top-line`
-    `tmux send-keys -X -t #{Config.pane_nr} -N #{Config.scroll_position} cursor-up`
-    `tmux send-keys -X -t #{Config.pane_nr} -N #{jump_to} cursor-right`
-  end
+  # Jump to line start
+  jump_to_line_start positions[position_index], screen_chars
 end
 
 if $PROGRAM_NAME == __FILE__
