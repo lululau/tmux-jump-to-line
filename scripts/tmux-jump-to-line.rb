@@ -82,7 +82,7 @@ def recover_alternate_screen_after
 end
 
 def prompt_char! # raises Timeout::Error
-  tmp_file = Tempfile.new 'tmux-jump'
+  tmp_file = Tempfile.new 'tmux-jump-to-line'
   Kernel.spawn(
     'tmux', 'command-prompt', '-1', '-p', 'char:',
     "run-shell \"printf '%1' >> #{tmp_file.path}\"")
@@ -143,6 +143,50 @@ def positions_of(jump_to_char, screen_chars)
   positions
 end
 
+def positions_of_line_starts(screen_chars)
+  positions = []
+  # Always include the first character position (line 0)
+  positions << 0
+  
+  # Find all line start positions (after newlines)
+  screen_chars.each_char.with_index do |char, i|
+    if char == "\n" && i + 1 < screen_chars.length
+      positions << i + 1
+    end
+  end
+  
+  positions
+end
+
+def jump_to_line_start(position, screen_chars)
+  # Calculate which line number this position corresponds to
+  # Count newlines before this position
+  line_number = screen_chars[0..position].count("\n")
+  
+  `tmux copy-mode -t #{Config.pane_nr}`
+  # begin: tmux weirdness when 1st line is empty
+  `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
+  `tmux send-keys -X -t #{Config.pane_nr} top-line`
+  `tmux send-keys -X -t #{Config.pane_nr} -N 200 cursor-right`
+  # end
+  `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
+  `tmux send-keys -X -t #{Config.pane_nr} top-line`
+  
+  # Calculate the target line relative to the top of the visible screen
+  # The screen starts at scroll_position lines from the top
+  # So we need to move down by (line_number - scroll_position) lines
+  target_line_offset = line_number - Config.scroll_position
+  
+  if target_line_offset > 0
+    `tmux send-keys -X -t #{Config.pane_nr} -N #{target_line_offset} cursor-down`
+  elsif target_line_offset < 0
+    `tmux send-keys -X -t #{Config.pane_nr} -N #{-target_line_offset} cursor-up`
+  end
+  
+  # Move to the start of the line
+  `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
+end
+
 def draw_keys_onto_tty(screen_chars, positions, keys, key_len)
   File.open(Config.pane_tty_file, 'a') do |tty|
     cursor = 0
@@ -186,32 +230,50 @@ def prompt_position_index!(positions, screen_chars) # raises Timeout::Error
 end
 
 def main
-  begin
-    jump_to_char = read_char_from_file! File.new(Config.tmp_file)
-  rescue Timeout::Error
-    Kernel.exit
+  line_mode = ENV['JUMP_LINE_MODE'] == '1'
+  
+  unless line_mode
+    begin
+      jump_to_char = read_char_from_file! File.new(Config.tmp_file)
+    rescue Timeout::Error
+      Kernel.exit
+    end
   end
+  
   `tmux send-keys -X -t #{Config.pane_nr} cancel` if Config.pane_mode == '1'
   start = -Config.scroll_position
   ending = -Config.scroll_position + Config.pane_height - 1
   screen_chars =
     `tmux capture-pane -p -t #{Config.pane_nr} -S #{start} -E #{ending}`[0..-2].gsub("︎", '') # without colors
-  positions = positions_of jump_to_char, screen_chars
+  
+  if line_mode
+    positions = positions_of_line_starts screen_chars
+  else
+    positions = positions_of jump_to_char, screen_chars
+  end
+  
   position_index = recover_screen_after do
     prompt_position_index! positions, screen_chars
   end
   Kernel.exit 0 if position_index.nil?
-  jump_to = positions[position_index]
-  `tmux copy-mode -t #{Config.pane_nr}`
-   # begin: tmux weirdness when 1st line is empty
-  `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
-  `tmux send-keys -X -t #{Config.pane_nr} top-line`
-  `tmux send-keys -X -t #{Config.pane_nr} -N 200 cursor-right`
-   # end
-  `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
-  `tmux send-keys -X -t #{Config.pane_nr} top-line`
-  `tmux send-keys -X -t #{Config.pane_nr} -N #{Config.scroll_position} cursor-up`
-  `tmux send-keys -X -t #{Config.pane_nr} -N #{jump_to} cursor-right`
+  
+  if line_mode
+    # Jump to line start
+    jump_to_line_start positions[position_index], screen_chars
+  else
+    # Original jump to character position
+    jump_to = positions[position_index]
+    `tmux copy-mode -t #{Config.pane_nr}`
+     # begin: tmux weirdness when 1st line is empty
+    `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
+    `tmux send-keys -X -t #{Config.pane_nr} top-line`
+    `tmux send-keys -X -t #{Config.pane_nr} -N 200 cursor-right`
+     # end
+    `tmux send-keys -X -t #{Config.pane_nr} start-of-line`
+    `tmux send-keys -X -t #{Config.pane_nr} top-line`
+    `tmux send-keys -X -t #{Config.pane_nr} -N #{Config.scroll_position} cursor-up`
+    `tmux send-keys -X -t #{Config.pane_nr} -N #{jump_to} cursor-right`
+  end
 end
 
 if $PROGRAM_NAME == __FILE__

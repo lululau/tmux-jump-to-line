@@ -4,12 +4,12 @@ require 'pry'
 ENV['JUMP_BACKGROUND_COLOR'] = "\e[0m\e[32m"
 ENV['JUMP_FOREGROUND_COLOR'] = "\e[1m\e[31m"
 
-require_relative '../scripts/tmux-jump'
+require_relative '../scripts/tmux-jump-to-line'
 
 Config.pane_nr = '%68'
 Config.pane_mode = '0'
 
-RSpec.describe 'tmux-jump' do
+RSpec.describe 'tmux-jump-to-line' do
   before do
     @read, @write = PTY.open
     Config.pane_tty_file = @write.path
